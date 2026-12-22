@@ -45,6 +45,36 @@ def meta(i):
 
 LATEST_FILE = os.path.join(ROOT, "latest.json")
 
+# Christmas genre, 15 November to 6 January: one tile per show ("ukcgxmas" + IMDb id) opening this addon's own show page that
+# lists only that show's Christmas episodes, with Cinemeta's episode ids so streams still resolve. Same rules as uk-tv-list.
+XMAS = re.compile(r"(?<!jarred )christmas|xmas|festive", re.I)  # Jarred Christmas is a comedian
+XMAS_ID = "ukcgxmas"
+
+def in_season():
+    t = time.gmtime()
+    return (t.tm_mon == 11 and t.tm_mday >= 15) or t.tm_mon == 12 or (t.tm_mon == 1 and t.tm_mday <= 6)
+
+def xmas_episodes(m):
+    """Aired episodes named Christmas/Xmas/Festive, or specials (season 0) first shown 24-26 December, oldest first."""
+    now = time.strftime("%Y-%m-%d", time.gmtime())
+    return sorted((v for v in m.get("videos", []) if v.get("released") and v["released"][:10] <= now and
+                   (XMAS.search(v.get("name") or v.get("title") or "") or (v.get("season") == 0 and re.search(r"-12-2[456]", v["released"])))),
+                  key=lambda v: v["released"])
+
+def xmas_tile(e, m, eps):
+    """Write the show's Christmas page under meta/series/ and return its catalog tile."""
+    xid = XMAS_ID + e["id"]
+    videos = [{"id": v["id"], "title": v.get("name") or v.get("title") or "", "season": v.get("season"), "episode": v.get("episode"),
+               "released": v["released"], "thumbnail": v.get("thumbnail"), "overview": v.get("overview")} for v in eps]
+    names = [f"{v['title']} ({v['released'][:4]})" for v in reversed(videos)]
+    desc = f"{len(videos)} Christmas episode{'s' if len(videos) > 1 else ''}: {', '.join(names[:6])}{' and more' if len(names) > 6 else ''}."
+    os.makedirs(os.path.join(ROOT, "meta", "series"), exist_ok=True)
+    json.dump({"meta": {"id": xid, "type": "series", "name": e["name"], "poster": e["poster"], "background": m.get("background"),
+                        "releaseInfo": e["releaseInfo"], "description": desc + ("\n\n" + m["description"] if m.get("description") else ""),
+                        "videos": videos}}, open(os.path.join(ROOT, "meta", "series", xid + ".json"), "w"))
+    return {"id": xid, "type": "series", "name": e["name"], "poster": e["poster"], "releaseInfo": videos[-1]["released"][:4],
+            "description": desc, "newest": videos[-1]["released"]}
+
 def latest_aired(m):
     """Date of the most recent episode that has already aired (YYYY-MM-DD), or None."""
     now = time.strftime("%Y-%m-%d", time.gmtime())
@@ -81,7 +111,8 @@ def main():
         dates = json.load(open(LATEST_FILE))
     except Exception:
         dates = {}
-    entries = []
+    entries, xmas = [], []
+    season = in_season()
     for s in shows:
         m = meta(s["id"])
         if m:
@@ -93,6 +124,10 @@ def main():
             d = latest_aired(m) or fallback_date(e["releaseInfo"])
             cap = end_cap(e["releaseInfo"])
             dates[s["id"]] = min(d, cap) if cap else d
+            # shortcut: a show whose Cinemeta fetch fails drops out of Christmas for that week's build; fine for a weekly run
+            eps = xmas_episodes(m) if season else []
+            if eps:
+                xmas.append(xmas_tile(e, m, eps))
         elif s["id"] in old:
             print("keeping previous entry for", s["id"])
             e = old[s["id"]]
@@ -113,20 +148,27 @@ def main():
     live_genres = [g for g in GENRES if any(g in gs for _, gs in entries)]
     for g in GENRES:
         dump(os.path.join(CATALOG, CAT_ID, f"genre={g}.json"), [e for e, gs in entries if g in gs])
+    # Christmas goes first in the genre menu, newest Christmas episode first
+    xmas.sort(key=lambda t: t["newest"], reverse=True)
+    for t in xmas:
+        del t["newest"]
+    dump(os.path.join(CATALOG, CAT_ID, "genre=Christmas.json"), xmas)
+    if xmas:
+        live_genres.insert(0, "Christmas")
     mpath = os.path.join(ROOT, "manifest.json")
     version = json.load(open(mpath))["version"] if os.path.exists(mpath) else "1.0.0"
     manifest = {
         "id": "io.github.ukcomedygameshows", "version": version, "name": NAME,
         "description": "Every UK comedy panel show, game show, quiz, chat show and stand-up showcase. No scripted shows, no reality.",
         "logo": "https://hertn.github.io/uk-comedy-game-shows/icon.svg",
-        "resources": ["catalog"], "types": ["series"], "idPrefixes": ["tt"],
+        "resources": ["catalog", {"name": "meta", "types": ["series"], "idPrefixes": [XMAS_ID]}], "types": ["series"], "idPrefixes": ["tt"],
         "catalogs": [{"type": "series", "id": CAT_ID, "name": NAME,
                       "extra": [{"name": "genre", "options": live_genres, "isRequired": False}],
                       "genres": live_genres, "extraSupported": ["genre"]}],
     }
     json.dump(manifest, open(mpath, "w"), indent=1)
     update_readme(entries)
-    print(len(entries), "shows")
+    print(len(entries), "shows,", len(xmas), "Christmas tiles")
 
 if __name__ == "__main__":
     main()
